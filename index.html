@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Marcar Casas No Atienden</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body, html { height: 100%; width: 100vw; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; background: #121212; }
+    #map { height: 100%; width: 100%; z-index: 1; }
+    .panel-flotante {
+      position: absolute; top: 10px; left: 10px; right: 10px; z-index: 1000;
+      background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(5px);
+      padding: 10px 12px; border-radius: 12px; box-shadow: 0 4px 18px rgba(0,0,0,0.28);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .panel-fila { display: flex; gap: 6px; align-items: center; }
+    select, button { font-size: 13px; padding: 8px 10px; border-radius: 8px; border: 1px solid #ccc; outline: none; }
+    select { flex: 1; background: #fff; font-weight: 500; }
+    button { background: #0969da; color: #fff; border: none; font-weight: 600; cursor: pointer; }
+    button:active { filter: brightness(0.9); }
+    button.btn-sec { background: #4b5563; }
+    .barra-estado { font-size: 11px; color: #374151; display: flex; justify-content: space-between; align-items: center; font-weight: 500; }
+    .chip-sync { font-size: 10px; padding: 2px 7px; border-radius: 999px; background: #e5e7eb; color: #374151; font-weight: bold; }
+    .chip-online { background: #dcfce7; color: #15803d; }
+    .chip-offline { background: #fee2e2; color: #b91c1c; }
+    .acciones-inferiores {
+      position: absolute; bottom: 20px; left: 12px; right: 12px; z-index: 1000;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .btn-marcar {
+      padding: 14px; font-size: 16px; background: #16a34a; color: white;
+      border: 2px solid #ffffff; border-radius: 12px; box-shadow: 0 4px 14px rgba(22, 163, 74, 0.45);
+      font-weight: bold; text-align: center; letter-spacing: 0.3px;
+    }
+    .popup-box { min-width: 190px; font-family: sans-serif; }
+    .popup-box h4 { font-size: 13px; color: #16a34a; margin-bottom: 4px; display: flex; align-items: center; gap: 4px; }
+    .popup-box input { width: 100%; padding: 7px; margin: 6px 0; border: 1px solid #ccc; border-radius: 6px; font-size: 12px; }
+    .popup-box .btn-row { display: flex; gap: 6px; margin-top: 4px; }
+    .popup-box button { font-size: 12px; padding: 6px 8px; flex: 1; }
+    .btn-danger { background: #dc2626 !important; }
+  </style>
+</head>
+<body>
+  <div class="panel-flotante">
+    <div class="panel-fila">
+      <select id="selector-ciudad">
+        <option value="b_irigoyen">Bernardo de Irigoyen (Misiones)</option>
+        <option value="d_cerqueira">Dionísio Cerqueira (SC)</option>
+        <option value="barracao">Barracão (PR)</option>
+        <option value="barranqueras">Barranqueras (Chaco)</option>
+        <option value="actual">Mi radio actual (GPS)</option>
+      </select>
+      <button onclick="descargarZonaOffline()">Bajar Ciudad</button>
+    </div>
+    <div class="panel-fila">
+      <button class="btn-sec" style="flex:1" onclick="cambiarCapa('calles')">Calles</button>
+      <button class="btn-sec" style="flex:1" onclick="cambiarCapa('satelite')">Satélite</button>
+      <button class="btn-sec" style="flex:1" onclick="map.setZoom(20)">Zoom 20</button>
+      <button class="btn-sec" style="flex:0.8" onclick="centrarGPS()">🎯 GPS</button>
+    </div>
+    <div class="barra-estado">
+      <span id="info-estado">Listo para marcar en el territorio.</span>
+      <span class="chip-sync chip-online" id="chip-red">Online</span>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="acciones-inferiores">
+    <button class="btn-marcar" onclick="marcarNoAtiendeGPS()">● MARCAR NO ATIENDE AQUÍ</button>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const SYNC_CONFIG = {
+      endpoint: "https://xyzcompany.supabase.co/rest/v1/marcas",
+      apiKey: "TU_SUPABASE_ANON_KEY"
+    };
+
+    const DB_NAME = "PredicacionGeoDB";
+    let db;
+    const marcadoresMap = new Map();
+
+    const reqDB = indexedDB.open(DB_NAME, 2);
+    reqDB.onupgradeneeded = (e) => {
+      const d = e.target.result;
+      if (!d.objectStoreNames.contains("tiles")) d.createObjectStore("tiles");
+      if (!d.objectStoreNames.contains("marcas")) {
+        const store = d.createObjectStore("marcas", { keyPath: "id" });
+        store.createIndex("ciudad", "ciudad", { unique: false });
+        store.createIndex("syncStatus", "syncStatus", { unique: false });
+      }
+    };
+    reqDB.onsuccess = (e) => {
+      db = e.target.result;
+      cargarMarcasLocales();
+      if (navigator.onLine) sincronizarOnline(false);
+    };
+
+    const OfflineTileLayer = L.TileLayer.extend({
+      createTile: function(coords, done) {
+        const tile = document.createElement('img');
+        const url = this.getTileUrl(coords);
+        tile.referrerPolicy = 'no-referrer';
+        if (!db) { tile.src = url; done(null, tile); return tile; }
+        const tx = db.transaction("tiles", "readonly");
+        const req = tx.objectStore("tiles").get(url);
+        req.onsuccess = () => {
+          if (req.result) {
+            tile.src = URL.createObjectURL(req.result);
+            done(null, tile);
+          } else {
+            tile.src = url;
+            tile.onload = () => done(null, tile);
+            tile.onerror = (err) => done(err, tile);
+          }
+        };
+        req.onerror = () => { tile.src = url; done(null, tile); };
+        return tile;
+      }
+    });
+
+    const capaCalles = new OfflineTileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxNativeZoom: 19, maxZoom: 21 });
+    const capaSatelite = new OfflineTileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxNativeZoom: 18, maxZoom: 21 });
+
+    const map = L.map('map', { center: [-26.2558, -53.6461], zoom: 17, maxZoom: 21, layers: [capaCalles], zoomControl: false });
+    let capaActiva = 'calles';
+    function cambiarCapa(tipo) {
+      if (tipo === 'calles' && capaActiva !== 'calles') { map.removeLayer(capaSatelite); map.addLayer(capaCalles); capaActiva = 'calles'; }
+      else if (tipo === 'satelite' && capaActiva !== 'satelite') { map.removeLayer(capaCalles); map.addLayer(capaSatelite); capaActiva = 'satelite'; }
+    }
+
+    let posGPS = null;
+    let markerGPS = null;
+    map.locate({ setView: true, maxZoom: 18, watch: true, enableHighAccuracy: true });
+    map.on('locationfound', (e) => {
+      posGPS = e.latlng;
+      if (!markerGPS) markerGPS = L.circleMarker(e.latlng, { radius: 7, color: '#0969da', fillColor: '#38bdf8', fillOpacity: 0.9, weight: 2 }).addTo(map);
+      else markerGPS.setLatLng(e.latlng);
+    });
+
+    function centrarGPS() {
+      if (posGPS) map.setView(posGPS, 20);
+      else map.locate({ setView: true, maxZoom: 20 });
+    }
+
+    map.on('click', (e) => guardarNuevaMarca(e.latlng.lat, e.latlng.lng));
+    function marcarNoAtiendeGPS() {
+      const c = posGPS || map.getCenter();
+      guardarNuevaMarca(c.lat, c.lng);
+    }
+
+    function guardarNuevaMarca(lat, lng) {
+      const ciudadSel = document.getElementById("selector-ciudad").value;
+      const item = {
+        id: "m_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6),
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        nota: "",
+        ciudad: ciudadSel,
+        updatedAt: new Date().toISOString(),
+        syncStatus: "pending"
+      };
+      const tx = db.transaction("marcas", "readwrite");
+      tx.objectStore("marcas").put(item);
+      tx.oncomplete = () => {
+        renderPunto(item);
+        setEstado("Puntito guardado. Tócalo para nota o eliminar.");
+        if (navigator.onLine) sincronizarOnline(false);
+      };
+    }
+
+    function renderPunto(item) {
+      if (item.syncStatus === "deleted") return;
+      if (marcadoresMap.has(item.id)) {
+        map.removeLayer(marcadoresMap.get(item.id));
+      }
+      const pto = L.circleMarker([item.lat, item.lng], {
+        radius: 6,
+        fillColor: "#16a34a",
+        color: "#ffffff",
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 1
+      }).addTo(map);
+
+      pto.bindPopup(() => buildPopup(item));
+      marcadoresMap.set(item.id, pto);
+    }
+
+    function buildPopup(item) {
+      const div = document.createElement("div");
+      div.className = "popup-box";
+      div.innerHTML = `
+        <h4>● No Atienden</h4>
+        <input id="in-${item.id}" placeholder="Nota opcional (ej: portón blanco)" value="${item.nota || ''}">
+        <div class="btn-row">
+          <button onclick="actualizarNota('${item.id}')">Guardar</button>
+          <button class="btn-danger" onclick="confirmarBorrado('${item.id}')">Eliminar</button>
+        </div>
+      `;
+      return div;
+    }
+
+    window.actualizarNota = function(id) {
+      const txt = document.getElementById(`in-${id}`).value;
+      const tx = db.transaction("marcas", "readwrite");
+      const store = tx.objectStore("marcas");
+      store.get(id).onsuccess = (e) => {
+        const data = e.target.result;
+        if (!data) return;
+        data.nota = txt;
+        data.updatedAt = new Date().toISOString();
+        data.syncStatus = "pending";
+        store.put(data);
+        map.closePopup();
+        setEstado("Nota guardada correctamente.");
+        if (navigator.onLine) sincronizarOnline(false);
+      };
+    };
+
+    window.confirmarBorrado = function(id) {
+      const confirma = confirm("¿Deseas eliminar este puntito?");
+      if (!confirma) return;
+      const tx = db.transaction("marcas", "readwrite");
+      const store = tx.objectStore("marcas");
+      store.get(id).onsuccess = (e) => {
+        const data = e.target.result;
+        if (!data) return;
+        data.syncStatus = "deleted";
+        data.updatedAt = new Date().toISOString();
+        store.put(data);
+        const m = marcadoresMap.get(id);
+        if (m) { map.removeLayer(m); marcadoresMap.delete(id); }
+        map.closePopup();
+        setEstado("Puntito eliminado.");
+        if (navigator.onLine) sincronizarOnline(false);
+      };
+    };
+
+    function cargarMarcasLocales() {
+      const tx = db.transaction("marcas", "readonly");
+      tx.objectStore("marcas").openCursor().onsuccess = (e) => {
+        const c = e.target.result;
+        if (c) {
+          if (c.value.syncStatus !== "deleted") renderPunto(c.value);
+          c.continue();
+        }
+      };
+    }
+
+    async function sincronizarOnline(mostrarMensajeManual) {
+      if (!navigator.onLine || !SYNC_CONFIG.apiKey || SYNC_CONFIG.apiKey.startsWith("TU_")) return;
+      try {
+        setEstado("Sincronizando puntos...");
+        const txRead = db.transaction("marcas", "readonly");
+        const pendientes = [];
+        txRead.objectStore("marcas").openCursor().onsuccess = async (e) => {
+          const c = e.target.result;
+          if (c) {
+            if (c.value.syncStatus === "pending" || c.value.syncStatus === "deleted") pendientes.push(c.value);
+            c.continue();
+          } else {
+            for (const item of pendientes) {
+              await fetch(SYNC_CONFIG.endpoint, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "apikey": SYNC_CONFIG.apiKey, "Prefer": "resolution=merge-duplicates" },
+                body: JSON.stringify(item)
+              });
+              const txUpd = db.transaction("marcas", "readwrite");
+              if (item.syncStatus === "deleted") txUpd.objectStore("marcas").delete(item.id);
+              else { item.syncStatus = "synced"; txUpd.objectStore("marcas").put(item); }
+            }
+            const res = await fetch(`${SYNC_CONFIG.endpoint}?select=*`, { headers: { "apikey": SYNC_CONFIG.apiKey } });
+            const remotos = await res.json();
+            if (Array.isArray(remotos)) {
+              const txWrite = db.transaction("marcas", "readwrite");
+              remotos.forEach(r => {
+                if (r.syncStatus === "deleted") {
+                  txWrite.objectStore("marcas").delete(r.id);
+                  const m = marcadoresMap.get(r.id);
+                  if (m) { map.removeLayer(m); marcadoresMap.delete(r.id); }
+                } else {
+                  r.syncStatus = "synced";
+                  txWrite.objectStore("marcas").put(r);
+                  renderPunto(r);
+                }
+              });
+            }
+            setEstado("Sincronización online completada.");
+          }
+        };
+      } catch (err) { setEstado("Modo offline (sin sync remoto)."); }
+    }
+
+    window.addEventListener('online', () => {
+      document.getElementById("chip-red").className = "chip-sync chip-online";
+      document.getElementById("chip-red").innerText = "Online";
+      sincronizarOnline(false);
+    });
+    window.addEventListener('offline', () => {
+      document.getElementById("chip-red").className = "chip-sync chip-offline";
+      document.getElementById("chip-red").innerText = "Offline";
+      setEstado("Trabajando 100% offline.");
+    });
+
+    const CIUDADES = {
+      b_irigoyen: { minLat: -26.275, maxLat: -26.235, minLng: -53.665, maxLng: -53.625 },
+      d_cerqueira: { minLat: -26.290, maxLat: -26.240, minLng: -53.655, maxLng: -53.620 },
+      barracao: { minLat: -26.265, maxLat: -26.230, minLng: -53.645, maxLng: -53.605 },
+      barranqueras: { minLat: -27.505, maxLat: -27.465, minLng: -58.955, maxLng: -58.910 }
+    };
+    function long2tile(l, z) { return Math.floor((l + 180) / 360 * Math.pow(2, z)); }
+    function lat2tile(l, z) { return Math.floor((1 - Math.log(Math.tan(l * Math.PI / 180) + 1 / Math.cos(l * Math.PI / 180)) / Math.PI) / 2 * Math.pow(2, z)); }
+
+    async function descargarZonaOffline() {
+      const sel = document.getElementById("selector-ciudad").value;
+      let b = sel === "actual" ? { minLat: (posGPS||map.getCenter()).lat - 0.015, maxLat: (posGPS||map.getCenter()).lat + 0.015, minLng: (posGPS||map.getCenter()).lng - 0.015, maxLng: (posGPS||map.getCenter()).lng + 0.015 } : CIUDADES[sel];
+      setEstado("Descargando teselas de ciudad...");
+      const urls = [];
+      [14, 15, 16, 17].forEach(z => {
+        for (let x = long2tile(b.minLng, z); x <= long2tile(b.maxLng, z); x++) {
+          for (let y = lat2tile(b.maxLat, z); y <= lat2tile(b.minLat, z); y++) {
+            urls.push(`https://tile.openstreetmap.org/${z}/${x}/${y}.png`);
+          }
+        }
+      });
+      let bajadas = 0;
+      for (const u of urls) {
+        try {
+          const r = await fetch(u);
+          const blob = await r.blob();
+          const tx = db.transaction("tiles", "readwrite");
+          tx.objectStore("tiles").put(blob, u);
+          bajadas++;
+          if (bajadas % 25 === 0) setEstado(`Descarga offline: ${bajadas}/${urls.length}`);
+        } catch (err) {}
+      }
+      setEstado(`Ciudad guardada (${bajadas} teselas).`);
+    }
+
+    function setEstado(txt) { document.getElementById("info-estado").innerText = txt; }
+  </script>
+</body>
+</html>
